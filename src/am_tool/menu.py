@@ -18,20 +18,23 @@ from rich.text import Text
 from am_tool.accounts import read_accounts_report
 from am_tool.alerts import evaluate_alerts, filter_alerts_by_cooldown, reset_alert_cooldown
 from am_tool.agy_hook import get_hook_status, install_hook, uninstall_hook
-from am_tool.config import ToolConfig, set_config_value
-from am_tool.core_bridge import get_core_status, run_core_cli
+from am_tool.config import ToolConfig, save_config, set_config_value
+from am_tool.core_bridge import get_core_status, get_current_account, run_core_cli
 from am_tool.cost import calculate_cost_report
 from am_tool.notify import send_alert_toast
 from am_tool.storage import save_snapshot
+from am_tool.switcher import execute_switch, rank_candidates, read_switch_history
 from am_tool.ui import (
     build_overview_group,
     console,
     render_accounts_table,
     render_alerts_panel,
     render_brand_header,
+    render_candidates_table,
     render_context_table,
     render_cost_table,
     render_models_table,
+    render_switch_history_table,
     render_tokens_table,
 )
 from am_tool.usage import read_usage_report
@@ -58,6 +61,7 @@ MENU_ITEMS: list[MenuItem] = [
     MenuItem("5", "Alerts & Toasts", "Active threshold alerts, test toast & cooldown reset"),
     MenuItem("6", "Wake-Up & agy Hook", "Configure Windows auto-wake daemon & agy hook"),
     MenuItem("7", "Manager Core", "Inspect, start or stop standalone Manager core service"),
+    MenuItem("S", "Switch Accounts", "Auto-switch & quota-ranked account switcher"),
     MenuItem("8", "Settings", "Edit quota/context/cost thresholds & default window"),
     MenuItem("9", "Save Snapshot", "Export point-in-time JSON report to ~/.am-tool"),
     MenuItem("0", "Exit", "Quit AM-TOOL"),
@@ -92,7 +96,7 @@ def _render_menu_panel(selected_idx: int) -> Panel:
         lbl_style = "bold #38BDF8" if is_sel else "bold"
         grid.add_row(f"{cursor}[{key_style}]{item.hotkey}[/{key_style}]", f"[{lbl_style}]{item.label}[/{lbl_style}]", item.desc)
 
-    footer = Text("\n  Keys: [Up/Down] Move   [Enter] Open   [0-9] Quick Jump   [R] Refresh", style="muted")
+    footer = Text("\n  Keys: [Up/Down] Move   [Enter] Open   [0-9, S] Quick Jump   [R] Refresh", style="muted")
     return Panel(Group(grid, footer), title="Command Menu", border_style="#38BDF8", box=box.ROUNDED)
 
 
@@ -126,13 +130,13 @@ def _read_menu_choice(selected_idx: int, on_redraw: Callable[[int], None]) -> tu
                 return "refresh", selected_idx
             if ch in {"q", "Q", "\x03"}:
                 return "0", selected_idx
-            if ch.isdigit() and any(m.hotkey == ch for m in MENU_ITEMS):
-                return ch, selected_idx
+            if ch.upper() in {m.hotkey for m in MENU_ITEMS}:
+                return ch.upper(), selected_idx
     else:
-        raw = Prompt.ask("\nSelect action [0-9 or r]", default=MENU_ITEMS[selected_idx].hotkey).strip().lower()
-        if raw in {"r", "refresh"}:
+        raw = Prompt.ask("\nSelect action [0-9, S or r]", default=MENU_ITEMS[selected_idx].hotkey).strip().upper()
+        if raw in {"R", "REFRESH"}:
             return "refresh", selected_idx
-        if raw in {"q", "quit", "exit"}:
+        if raw in {"Q", "QUIT", "EXIT"}:
             return "0", selected_idx
         return raw, selected_idx
 
@@ -245,6 +249,60 @@ def _handle_core_service(cfg: ToolConfig) -> None:
         _pause()
 
 
+def _handle_switch(cfg: ToolConfig, window: str) -> None:
+    while True:
+        console.clear()
+        accounts, _, _, _, _, _ = _collect_state(cfg, window)
+        candidates = rank_candidates(accounts, family=cfg.auto_switch.family, model=cfg.auto_switch.model)
+        cur_cli = get_current_account(cfg.install_path, target=cfg.auto_switch.target)
+        asw = cfg.auto_switch
+        console.print(Panel(
+            f"[bold]Auto-Switch:[/bold] {'ENABLED' if asw.enabled else 'DISABLED'}  |  "
+            f"[bold]Target:[/bold] {asw.target}  |  [bold]Family:[/bold] {asw.family}  |  "
+            f"[bold]Trigger <=[/bold] {asw.trigger_quota_pct:.0f}%  |  [bold]Min Gain +[/bold] {asw.min_gain_pct:.0f}%\n"
+            f"[bold]Standalone CLI Lock:[/bold] {cur_cli.get('reason') or cur_cli.get('stdout') or 'ready'}",
+            title="Account Auto-Switcher",
+            border_style="#38BDF8",
+            box=box.ROUNDED,
+        ))
+        console.print(render_candidates_table(candidates))
+        ch = Prompt.ask(
+            "Action: [1] Dry-Run Auto-Switch  [2] Auto-Switch Now  [3] Switch to Specific Account  [4] Toggle Auto-Switch  [5] Edit Target/Family/Trigger  [6] History  [0] Back",
+            choices=["1", "2", "3", "4", "5", "6", "0"],
+            default="0",
+        )
+        if ch == "0":
+            return
+        if ch == "1":
+            console.print(execute_switch(cfg, dry_run=True))
+            _pause()
+        elif ch == "2":
+            force = Prompt.ask("Force switch even if current quota is above trigger?", choices=["y", "n"], default="n") == "y"
+            console.print(execute_switch(cfg, force=force, notify=True))
+            _pause()
+        elif ch == "3":
+            target_id = Prompt.ask("Account email or ID (leave empty for #1 ranked)", default="")
+            tgt = Prompt.ask("Client target", choices=["agy", "classic", "ide"], default=asw.target)
+            console.print(execute_switch(cfg, account_id=target_id or None, target=tgt, force=True, notify=True))
+            _pause()
+        elif ch == "4":
+            cfg.auto_switch.enabled = not cfg.auto_switch.enabled
+            save_config(cfg)
+            console.print(f"[ok]Auto-switch is now {'ENABLED' if cfg.auto_switch.enabled else 'DISABLED'}.[/ok]")
+            _pause()
+        elif ch == "5":
+            tgt = Prompt.ask("Target client", choices=["agy", "classic", "ide"], default=asw.target)
+            fam = Prompt.ask("Quota family", choices=["all", "gemini", "claude"], default=asw.family)
+            trig = Prompt.ask("Trigger quota %", default=str(asw.trigger_quota_pct))
+            set_config_value(cfg, "auto_switch.target", tgt)
+            set_config_value(cfg, "auto_switch.family", fam)
+            set_config_value(cfg, "auto_switch.trigger_quota_pct", trig)
+            _pause()
+        elif ch == "6":
+            console.print(render_switch_history_table(read_switch_history(cfg.switch_history_path, limit=15)))
+            _pause()
+
+
 def _handle_settings(cfg: ToolConfig) -> str:
     while True:
         console.clear()
@@ -312,6 +370,8 @@ def run_menu(cfg: ToolConfig, window: str) -> None:
             _handle_wakeup_hook(cfg)
         elif choice == "7":
             _handle_core_service(cfg)
+        elif choice == "S":
+            _handle_switch(cfg, window)
         elif choice == "8":
             window = _handle_settings(cfg)
         elif choice == "9":

@@ -14,20 +14,29 @@ from am_tool import __version__
 from am_tool.accounts import read_accounts_report
 from am_tool.agy_hook import collect_hook, get_hook_status, install_hook, uninstall_hook
 from am_tool.alerts import evaluate_alerts, filter_alerts_by_cooldown, reset_alert_cooldown
-from am_tool.config import ToolConfig, load_config, reset_config, set_config_value
-from am_tool.core_bridge import get_core_status, run_core_cli
+from am_tool.config import ToolConfig, load_config, reset_config, save_config, set_config_value
+from am_tool.core_bridge import get_core_status, get_current_account, get_switch_status, run_core_cli
 from am_tool.cost import calculate_cost_report
 from am_tool.menu import run_menu
 from am_tool.notify import send_alert_toast
 from am_tool.storage import list_snapshots, save_snapshot
+from am_tool.switcher import (
+    execute_switch,
+    plan_auto_switch,
+    rank_candidates,
+    read_switch_history,
+    read_switch_state,
+)
 from am_tool.ui import (
     build_overview_group,
     console,
     render_accounts_table,
     render_alerts_panel,
+    render_candidates_table,
     render_context_table,
     render_cost_table,
     render_models_table,
+    render_switch_history_table,
     render_tokens_table,
 )
 from am_tool.usage import WINDOW_SECONDS, read_usage_report
@@ -240,12 +249,162 @@ def live(state: ToolContext, interval: int, notify: bool, exit_when_closed: bool
                     fresh = filter_alerts_by_cooldown(found, state.cfg.alert_state_path, state.cfg.thresholds.toast_cooldown_seconds)
                     for al in fresh[:2]:
                         send_alert_toast(al.title, al.message, severity=al.severity)
+                if state.cfg.auto_switch.enabled:
+                    execute_switch(state.cfg, auto_only=True, notify=notify)
                 live_view.update(build_overview_group(accounts, usage, cost_rep, found, str(svc.get("service_state", "unknown")), procs))
                 if exit_when_closed and saw_active and not procs:
                     break
                 time.sleep(max(1, interval))
     except KeyboardInterrupt:
         pass
+
+
+@cli.group(invoke_without_command=True)
+@click.pass_context
+def switch(ctx: click.Context) -> None:
+    """Rank accounts by quota and manually or automatically switch clients."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(switch_status)
+
+
+@switch.command("candidates")
+@click.option("--family", type=click.Choice(["all", "gemini", "claude"]), default=None)
+@click.option("--model", default=None, help="Filter/score against a specific model ID.")
+@click.pass_obj
+def switch_candidates(state: ToolContext, family: str | None, model: str | None) -> None:
+    """Show quota-ranked candidate accounts."""
+    fam = family or state.cfg.auto_switch.family
+    mod = model if model is not None else state.cfg.auto_switch.model
+    report = read_accounts_report(state.cfg.accounts_db_path, mask_email=state.cfg.mask_email)
+    ranked = rank_candidates(report, family=fam, model=mod)
+    if state.json_mode:
+        _emit_json({"family": fam, "model": mod, "candidates": [c.to_dict() for c in ranked]})
+    else:
+        console.print(render_candidates_table(ranked, title=f"Ranked Candidates (family={fam}{f', model={mod}' if mod else ''})"))
+
+
+@switch.command("now")
+@click.argument("account", required=False)
+@click.option("--target", type=click.Choice(["agy", "classic", "ide"]), default=None)
+@click.option("--family", type=click.Choice(["all", "gemini", "claude"]), default=None)
+@click.option("--model", default=None)
+@click.option("--dry-run", is_flag=True, help="Show planned switch without executing.")
+@click.option("--notify", is_flag=True, help="Send Windows toast notification.")
+@click.pass_obj
+def switch_now(
+    state: ToolContext,
+    account: str | None,
+    target: str | None,
+    family: str | None,
+    model: str | None,
+    dry_run: bool,
+    notify: bool,
+) -> None:
+    """Switch client to ACCOUNT (email/ID) or top-ranked healthy account."""
+    res = execute_switch(
+        state.cfg,
+        account_id=account,
+        target=target,
+        family=family,
+        model=model,
+        dry_run=dry_run,
+        force=True,
+        notify=notify,
+    )
+    _emit_json(res) if state.json_mode else console.print(res)
+    if not res.get("ok") and not dry_run:
+        raise SystemExit(1)
+
+
+@switch.command("auto")
+@click.option("--target", type=click.Choice(["agy", "classic", "ide"]), default=None)
+@click.option("--family", type=click.Choice(["all", "gemini", "claude"]), default=None)
+@click.option("--model", default=None)
+@click.option("--trigger", type=float, default=None, help="Trigger threshold quota %.")
+@click.option("--dry-run", is_flag=True, help="Evaluate auto-switch without applying.")
+@click.option("--force", is_flag=True, help="Bypass trigger threshold & cooldown.")
+@click.option("--notify", is_flag=True, help="Send Windows toast notification.")
+@click.pass_obj
+def switch_auto(
+    state: ToolContext,
+    target: str | None,
+    family: str | None,
+    model: str | None,
+    trigger: float | None,
+    dry_run: bool,
+    force: bool,
+    notify: bool,
+) -> None:
+    """Evaluate current quota vs threshold and switch to best candidate if needed."""
+    res = execute_switch(
+        state.cfg,
+        target=target,
+        family=family,
+        model=model,
+        trigger_pct=trigger,
+        dry_run=dry_run,
+        force=force,
+        notify=notify,
+        auto_only=True,
+    )
+    _emit_json(res) if state.json_mode else console.print(res)
+
+
+@switch.command("enable")
+@click.option("--target", type=click.Choice(["agy", "classic", "ide"]), default=None)
+@click.option("--family", type=click.Choice(["all", "gemini", "claude"]), default=None)
+@click.option("--trigger", type=float, default=None)
+@click.pass_obj
+def switch_enable(state: ToolContext, target: str | None, family: str | None, trigger: float | None) -> None:
+    """Enable automatic account switching in wakeup daemon and live watch."""
+    state.cfg.auto_switch.enabled = True
+    if target:
+        state.cfg.auto_switch.target = target
+    if family:
+        state.cfg.auto_switch.family = family
+    if trigger is not None:
+        state.cfg.auto_switch.trigger_quota_pct = trigger
+    save_config(state.cfg)
+    out = {"ok": True, "auto_switch": state.cfg.to_dict()["auto_switch"]}
+    _emit_json(out) if state.json_mode else console.print(f"[ok]Auto-switch enabled[/ok] (target={state.cfg.auto_switch.target}, family={state.cfg.auto_switch.family}, trigger<={state.cfg.auto_switch.trigger_quota_pct}%)")
+
+
+@switch.command("disable")
+@click.pass_obj
+def switch_disable(state: ToolContext) -> None:
+    """Disable automatic account switching."""
+    state.cfg.auto_switch.enabled = False
+    save_config(state.cfg)
+    out = {"ok": True, "enabled": False}
+    _emit_json(out) if state.json_mode else console.print("[warn]Auto-switch disabled.[/warn]")
+
+
+@switch.command("status")
+@click.pass_obj
+def switch_status(state: ToolContext) -> None:
+    """Show auto-switch configuration, candidate preview, and standalone CLI lock state."""
+    report = read_accounts_report(state.cfg.accounts_db_path, mask_email=state.cfg.mask_email)
+    decision = plan_auto_switch(
+        report,
+        state.cfg.auto_switch,
+        last_switch_epoch=float(read_switch_state(state.cfg.switch_state_path).get("last_switch_epoch") or 0.0),
+    )
+    payload = {
+        "auto_switch": state.cfg.to_dict()["auto_switch"],
+        "decision": decision.to_dict(),
+        "current_cli": get_current_account(state.cfg.install_path, target=state.cfg.auto_switch.target),
+        "bridge_switch_status": get_switch_status(state.cfg.install_path),
+    }
+    _emit_json(payload) if state.json_mode else console.print(payload)
+
+
+@switch.command("history")
+@click.option("--limit", default=15, show_default=True)
+@click.pass_obj
+def switch_history(state: ToolContext, limit: int) -> None:
+    """List recent account switch events."""
+    items = read_switch_history(state.cfg.switch_history_path, limit=limit)
+    _emit_json({"history": items}) if state.json_mode else console.print(render_switch_history_table(items))
 
 
 @cli.group(invoke_without_command=True)

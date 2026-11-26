@@ -280,6 +280,57 @@ def render_alerts_panel(alerts: list[Alert]) -> Panel:
     return Panel(lines, title=f"Active Alerts ({len(alerts)})", border_style=border, box=box.ROUNDED)
 
 
+def render_candidates_table(candidates: list[Any], title: str = "Ranked Account Switch Candidates") -> Table:
+    table = Table(title=title, box=box.SIMPLE_HEAVY, border_style="border", expand=True)
+    table.add_column("#", justify="right", width=3)
+    table.add_column("Account", style="bold")
+    table.add_column("Tier", width=7)
+    table.add_column("Target Quota", width=20)
+    table.add_column("Weekly", justify="right", width=9)
+    table.add_column("Score", justify="right", width=8)
+    table.add_column("Status / Note")
+
+    for idx, c in enumerate(candidates, start=1):
+        badge = " [accent](active)[/accent]" if c.is_active else ""
+        q = c.effective_quota_pct
+        q_st = quota_style(q)
+        q_txt = f"[{q_st}]{meter_bar(q)} {q:.1f}%[/{q_st}]" if q is not None else "[muted]n/a[/muted]"
+        w_txt = f"{c.weekly_quota_pct:.1f}%" if c.weekly_quota_pct is not None else "-"
+        sc_txt = f"{c.score:.1f}" if c.eligible else "-"
+        note = "[ok]eligible[/ok]" if c.eligible else f"[crit]{c.disqualify_reason}[/crit]"
+        table.add_row(str(idx), f"{c.email}{badge}", c.subscription_tier, q_txt, w_txt, sc_txt, note)
+    if not candidates:
+        table.add_row("-", "[muted]No accounts found[/muted]", "-", "-", "-", "-", "-")
+    return table
+
+
+def render_switch_history_table(history: list[dict[str, Any]]) -> Table:
+    table = Table(title="Recent Account Switch History", box=box.SIMPLE_HEAVY, border_style="border", expand=True)
+    table.add_column("Time", width=20)
+    table.add_column("Mode", width=8)
+    table.add_column("Target", width=8)
+    table.add_column("To Account", style="bold")
+    table.add_column("Quota", justify="right", width=8)
+    table.add_column("Outcome")
+
+    for item in history:
+        ok = bool(item.get("ok"))
+        out = f"[ok]OK[/ok] ({item.get('reason', '')})" if ok else f"[crit]BLOCKED/FAIL[/crit] ({item.get('reason', '')})"
+        q = item.get("to_quota_pct")
+        q_txt = f"{float(q):.0f}%" if isinstance(q, (int, float)) else "-"
+        table.add_row(
+            str(item.get("timestamp", ""))[:19],
+            str(item.get("mode", "-")),
+            str(item.get("target", "-")),
+            str(item.get("to_email") or item.get("to_account_id") or "-"),
+            q_txt,
+            out,
+        )
+    if not history:
+        table.add_row("[muted]No switch events recorded yet[/muted]", "-", "-", "-", "-", "-")
+    return table
+
+
 def build_overview_group(
     accounts: AccountQuotaReport,
     usage: TokenUsageReport,

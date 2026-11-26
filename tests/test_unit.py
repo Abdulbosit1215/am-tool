@@ -243,3 +243,81 @@ def test_settings_hook_and_wakeup_temp(tmp_path: Path, monkeypatch) -> None:
     assert install_wakeup(cfg, mode="popup", startup_dir=startup)["installed"] is True
     assert get_wakeup_status(startup_dir=startup)["uses_am_tool"] is True
     assert uninstall_wakeup(startup_dir=startup)["removed"] is True
+
+
+def test_switcher_ranking_weekly_disqualification_and_cooldown(tmp_path: Path, monkeypatch) -> None:
+    from am_tool.switcher import execute_switch, plan_auto_switch, rank_candidates, read_switch_history
+
+    monkeypatch.setenv("AM_TOOL_DISABLE_TOAST", "1")
+    db = tmp_path / "cloud_accounts.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, email TEXT NOT NULL, name TEXT,
+            token_json TEXT NOT NULL, quota_json TEXT, health_json TEXT,
+            device_profile_json TEXT, device_history_json TEXT,
+            created_at INTEGER NOT NULL, last_used INTEGER NOT NULL,
+            status TEXT DEFAULT 'active', status_reason TEXT,
+            is_active INTEGER DEFAULT 0, proxy_priority INTEGER NOT NULL DEFAULT 50,
+            proxy_enabled INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    now_ms = int(time.time() * 1000)
+
+    def _q(tier: str, h5: float, wk: float) -> str:
+        return json.dumps({
+            "subscription_tier": tier,
+            "quota_groups": [{"display_name": "Pool", "buckets": [
+                {"bucket_id": "gemini-5h", "window": "5h", "remaining_fraction": h5, "reset_time": "2026-11-27T08:00:00Z"},
+                {"bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": wk, "reset_time": "2026-12-03T08:00:00Z"},
+            ]}],
+            "models": {"gemini-4-neon-high": {"percentage": int(h5 * 100), "max_tokens": 1_000_000, "max_output_tokens": 65536}},
+        })
+
+    rows = [
+        ("a-cur", "google", "cur@example.com", "Cur", "{}", _q("pro", 0.08, 0.70), None, None, None, now_ms, now_ms, "active", None, 1, 10, 1),
+        ("a-wklow", "google", "wklow@example.com", "WkLow", "{}", _q("ultra", 0.95, 0.04), None, None, None, now_ms, now_ms, "active", None, 0, 10, 1),
+        ("a-best", "google", "best@example.com", "Best", "{}", _q("pro", 0.90, 0.80), None, None, None, now_ms, now_ms, "active", None, 0, 10, 1),
+    ]
+    conn.executemany("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+    cfg = load_config(data_dir=tmp_path, state_dir=tmp_path / "state")
+    set_config_value(cfg, "auto_switch.enabled", "true")
+    set_config_value(cfg, "auto_switch.target", "agy")
+    set_config_value(cfg, "auto_switch.family", "gemini")
+    set_config_value(cfg, "auto_switch.trigger_quota_pct", "15")
+    reloaded = load_config(data_dir=tmp_path, state_dir=tmp_path / "state")
+    assert reloaded.auto_switch.enabled is True
+    assert reloaded.auto_switch.family == "gemini"
+
+    rep = read_accounts_report(db)
+    ranked = rank_candidates(rep, family="gemini")
+    assert ranked[0].account_id == "a-best"
+    wklow = next(c for c in ranked if c.account_id == "a-wklow")
+    assert wklow.eligible is False
+    assert "weekly_exhausted" in (wklow.disqualify_reason or "")
+
+    dec = plan_auto_switch(rep, reloaded.auto_switch, now_epoch=5000.0, last_switch_epoch=0.0)
+    assert dec.should_switch is True
+    assert dec.candidate_account_id == "a-best"
+
+    cool_dec = plan_auto_switch(rep, reloaded.auto_switch, now_epoch=5100.0, last_switch_epoch=5000.0)
+    assert cool_dec.should_switch is False
+    assert "cooldown_active" in cool_dec.reason
+
+    dry = execute_switch(reloaded, dry_run=True)
+    assert dry["ok"] is True and dry["dry_run"] is True and dry["would_switch_to"] == "a-best"
+
+    monkeypatch.setattr(
+        "am_tool.switcher.switch_account",
+        lambda *a, **kw: {"ok": False, "reason": "desktop_owns_profile", "desktop_pid": 27808, "hint": "Close desktop GUI"},
+    )
+    blocked = execute_switch(reloaded, force=True, notify=True)
+    assert blocked["ok"] is False
+    assert blocked["bridge"]["reason"] == "desktop_owns_profile"
+    hist = read_switch_history(reloaded.switch_history_path)
+    assert len(hist) == 1 and hist[0]["reason"] == "desktop_owns_profile"

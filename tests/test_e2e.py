@@ -76,7 +76,18 @@ class TestAmToolSubprocess:
         assert "hook" in low
 
     def test_json_commands(self) -> None:
-        for cmd in (["overview"], ["limits", "--models"], ["tokens"], ["ctx"], ["cost"], ["alerts", "check"]):
+        for cmd in (
+            ["overview"],
+            ["limits", "--models"],
+            ["tokens"],
+            ["ctx"],
+            ["cost"],
+            ["alerts", "check"],
+            ["switch", "candidates"],
+            ["switch", "auto", "--dry-run"],
+            ["switch", "status"],
+            ["switch", "history"],
+        ):
             res = self._run(["--json", "--mask-email", *cmd])
             assert isinstance(json.loads(res.stdout), dict)
 

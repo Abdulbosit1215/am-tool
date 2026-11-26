@@ -20,6 +20,7 @@ from am_tool.config import ToolConfig
 from am_tool.cost import calculate_cost_report
 from am_tool.notify import send_alert_toast
 from am_tool.storage import locked_save_json
+from am_tool.switcher import execute_switch
 from am_tool.usage import read_usage_report
 
 STARTUP_SCRIPT_NAME = "AntigravityUsageWatcher.vbs"
@@ -36,6 +37,7 @@ class WakeupCycleResult:
     popup_pid: int | None
     alerts_total: int
     toasts_sent: int
+    auto_switch: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -171,8 +173,12 @@ def run_wakeup_cycle(
                 res = send_alert_toast(al.title, al.message, severity=al.severity)
                 if res.get("sent"):
                     toasts_sent += 1
+        auto_switch_res = None
+        if cfg.auto_switch.enabled:
+            auto_switch_res = execute_switch(cfg, auto_only=True, notify=notify)
     else:
         popup_pid = None
+        auto_switch_res = None
 
     result = WakeupCycleResult(
         timestamp=datetime.now(timezone.utc).isoformat(),
@@ -184,6 +190,7 @@ def run_wakeup_cycle(
         popup_pid=popup_pid,
         alerts_total=len(alerts),
         toasts_sent=toasts_sent,
+        auto_switch=auto_switch_res,
     )
     locked_save_json(cfg.watcher_state_path, result.to_dict(), indent=2)
     return result, is_active, popup_pid

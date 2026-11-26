@@ -55,6 +55,19 @@ class AlertThresholds:
 
 
 @dataclass
+class AutoSwitchConfig:
+    enabled: bool = False
+    target: str = "agy"
+    family: str = "all"
+    model: str | None = None
+    trigger_quota_pct: float = 15.0
+    min_candidate_quota_pct: float = 25.0
+    min_gain_pct: float = 10.0
+    cooldown_seconds: int = 600
+    auto_start_core: bool = True
+
+
+@dataclass
 class ToolConfig:
     data_dir: str = str(DEFAULT_DATA_DIR)
     state_dir: str = str(DEFAULT_STATE_DIR)
@@ -62,6 +75,7 @@ class ToolConfig:
     default_window: str = "24h"
     watch_processes: list[str] = field(default_factory=lambda: list(DEFAULT_WATCH_PROCESSES))
     thresholds: AlertThresholds = field(default_factory=AlertThresholds)
+    auto_switch: AutoSwitchConfig = field(default_factory=AutoSwitchConfig)
     pricing: dict[str, dict[str, float]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PRICING))
     mask_email: bool = False
 
@@ -101,6 +115,14 @@ class ToolConfig:
     def watcher_state_path(self) -> Path:
         return self.state_path / "watcher.state.json"
 
+    @property
+    def switch_history_path(self) -> Path:
+        return self.state_path / "switch_history.json"
+
+    @property
+    def switch_state_path(self) -> Path:
+        return self.state_path / "switch_state.json"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -135,6 +157,22 @@ def _merge_raw(raw: dict[str, Any], cfg: ToolConfig) -> ToolConfig:
                 setattr(cfg.thresholds, name, float(t[name]))
         if "toast_cooldown_seconds" in t:
             cfg.thresholds.toast_cooldown_seconds = int(t["toast_cooldown_seconds"])
+    if isinstance(raw.get("auto_switch"), dict):
+        s = raw["auto_switch"]
+        if "enabled" in s:
+            cfg.auto_switch.enabled = bool(s["enabled"])
+        if "auto_start_core" in s:
+            cfg.auto_switch.auto_start_core = bool(s["auto_start_core"])
+        for str_name in ("target", "family"):
+            if str_name in s and isinstance(s[str_name], str):
+                setattr(cfg.auto_switch, str_name, s[str_name].lower())
+        if "model" in s:
+            cfg.auto_switch.model = str(s["model"]) if s["model"] else None
+        for float_name in ("trigger_quota_pct", "min_candidate_quota_pct", "min_gain_pct"):
+            if float_name in s:
+                setattr(cfg.auto_switch, float_name, float(s[float_name]))
+        if "cooldown_seconds" in s:
+            cfg.auto_switch.cooldown_seconds = int(s["cooldown_seconds"])
     if isinstance(raw.get("pricing"), dict):
         for model_key, rates in raw["pricing"].items():
             if isinstance(rates, dict):
@@ -204,6 +242,28 @@ def set_config_value(cfg: ToolConfig, key: str, value: str) -> ToolConfig:
             setattr(cfg.thresholds, field_name, int(value))
         else:
             setattr(cfg.thresholds, field_name, float(value))
+    elif len(parts) == 2 and parts[0] == "auto_switch":
+        field_name = parts[1]
+        if not hasattr(cfg.auto_switch, field_name):
+            raise ValueError(f"Unknown auto_switch key: {field_name}")
+        if field_name in {"enabled", "auto_start_core"}:
+            setattr(cfg.auto_switch, field_name, value.strip().lower() in {"1", "true", "yes", "on"})
+        elif field_name == "cooldown_seconds":
+            setattr(cfg.auto_switch, field_name, int(value))
+        elif field_name in {"trigger_quota_pct", "min_candidate_quota_pct", "min_gain_pct"}:
+            setattr(cfg.auto_switch, field_name, float(value))
+        elif field_name == "model":
+            cfg.auto_switch.model = value.strip() or None
+        elif field_name == "target":
+            v = value.strip().lower()
+            if v not in {"agy", "classic", "ide"}:
+                raise ValueError("auto_switch.target must be agy, classic, or ide")
+            cfg.auto_switch.target = v
+        elif field_name == "family":
+            v = value.strip().lower()
+            if v not in {"all", "gemini", "claude"}:
+                raise ValueError("auto_switch.family must be all, gemini, or claude")
+            cfg.auto_switch.family = v
     elif len(parts) == 3 and parts[0] == "pricing":
         _, model_key, rate_key = parts
         if rate_key not in {"input", "cached_input", "output", "reasoning"}:

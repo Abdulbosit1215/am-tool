@@ -9,12 +9,19 @@ Standalone Python CLI & interactive Menu TUI for monitoring **Antigravity Manage
 - **Estimated Spend (`am-tool cost`)**: Configurable per-1M token list-price USD breakdown across Gemini, Claude, and GPT model families.
 - **Wake-Up & Low-Quota Alerts (`am-tool wakeup`, `am-tool alerts`, `am-tool hook`)**: Detects when Antigravity opens (`Antigravity.exe`, `Antigravity IDE.exe`, `antigravity-manager.exe`, `agy.exe`), fires cooldown-deduplicated Windows toast notifications, and opens a live monitor console.
 
+- **Auto-Switch & Account Switching (`am-tool switch`)**: Ranks accounts by tier, 5h/weekly quota, and proxy priority, automatically or manually switches targets (`agy`, `classic`, `ide`) via Antigravity Manager's official standalone CLI, and records non-secret switch history.
+  - *Note*: If Antigravity Manager Desktop GUI is open, it owns the profile lock (`desktop_owns_profile`). Close the Desktop GUI for standalone core switches, or use the desktop app directly.
+
 ## Command Quick Reference
 ```bash
-am-tool                           # Interactive Menu TUI
+am-tool                           # Interactive Menu TUI (0-9, S)
 am-tool overview                  # Tactical summary dashboard
 am-tool live                      # Auto-refreshing live monitor
 am-tool limits --models           # Account pools & model limits
+am-tool switch candidates         # Quota-ranked switch candidates
+am-tool switch auto --dry-run     # Preview automatic switch decision
+am-tool switch enable             # Enable auto-switch on wakeup / live watch
+am-tool switch now [ACCOUNT]      # Switch immediately to best or named account
 am-tool tokens --window 7d        # Token breakdown by model
 am-tool ctx                       # Context window fill per session
 am-tool cost --window 7d          # Estimated USD spend
